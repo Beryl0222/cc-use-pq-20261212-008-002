@@ -6,9 +6,12 @@ import { sourceStatus } from "./observations/archive.js";
 import { instructorWindows, learnerHistory, sourceDependencies } from "./lesson/explain.js";
 import { assess } from "./lesson/review.js";
 import { classReport, differences, instrumentReport } from "./lesson/registry.js";
-import { loadBytes, loadReceipt, workspace } from "./custody/read-files.js";
+import { loadBytes, loadReceipt, scanFile, workspace } from "./custody/read-files.js";
 import { issue, proofReport, verify } from "./custody/snapshot.js";
 import { certifyPacket, studyPacket } from "./custody/transcript.js";
+import { Journal, intakeBatchLimit } from "./intake/journal.js";
+import { TimedStore } from "./intake/timed.js";
+import { arrivalSummary, participation, recheckReceipt, reviewAt } from "./intake/review.js";
 import { limits } from "./xml/tokenizer.js";
 
 const help = [
@@ -27,6 +30,12 @@ const help = [
   "send CHUNK RECEIPT BYTES STATION=FILE...",
   "check RECEIPT TRANSCRIPT",
   "compare CHUNK SESSION AT MAX PREVIOUS... -- CURRENT...",
+  "arrive CHUNK STORE SOURCE ARRIVAL STATION=FILE",
+  "arrivals STORE",
+  "fetch STORE ORIGIN ORDINAL",
+  "timed-review STORE SESSION ARRIVAL-CUTOFF BUSINESS-AT",
+  "timed-recheck STORE RECEIPT ARRIVAL-CUTOFF BUSINESS-AT",
+  "timed-participation STORE RECEIPT ARRIVAL-CUTOFF BUSINESS-AT MAX",
 ].join("\n");
 
 function num(raw: string, label: string, lo = 0, hi = 1_000_000) {
@@ -50,6 +59,64 @@ export async function command(params: string[]) {
   }
   if (action === "check") {
     return certifyPacket(await loadBytes(argument(args, 0), limits.stream), await loadReceipt(n));
+  }
+  if (action === "arrivals") {
+    const store = await TimedStore.open(argument(params, 1));
+    try {
+      return arrivalSummary(store);
+    } finally {
+      await store.close();
+    }
+  }
+  if (action === "arrive") {
+    const size = num(n, "byte chunk", 1, 131072);
+    const storeDir = argument(args, 0);
+    const source = code(argument(args, 1));
+    const arrival = num(argument(args, 2), "arrival time");
+    const assignment = argument(args, 3);
+    if (!assignment.includes("=")) {
+      throw new RangeError("arrival source must be written id=path");
+    }
+    const split = assignment.indexOf("=");
+    if (assignment.slice(0, split) !== source) {
+      throw new RangeError("arrival source id must match its file assignment");
+    }
+    const journal = await Journal.open(storeDir);
+    const parts: Buffer[] = [];
+    await scanFile(assignment.slice(split + 1), limits.stream, chunk => parts.push(Buffer.from(chunk)), size);
+    const result = await journal.ingest(source, assignment.slice(split + 1), arrival, parts);
+    return { ...result, batchLimit: intakeBatchLimit };
+  }
+  if (action === "fetch") {
+    const store = await TimedStore.open(argument(params, 1));
+    try {
+      return await store.fetch(code(argument(params, 2)), num(argument(params, 3), "ordinal", 1, limits.elements));
+    } finally {
+      await store.close();
+    }
+  }
+  if (action === "timed-review") {
+    const store = await TimedStore.open(argument(params, 1));
+    try {
+      return await reviewAt(store, code(argument(params, 2)),
+        num(argument(params, 3), "arrival cutoff"), num(argument(params, 4), "business time"));
+    } finally {
+      await store.close();
+    }
+  }
+  if (action === "timed-recheck" || action === "timed-participation") {
+    const store = await TimedStore.open(argument(params, 1));
+    const receipt = await loadReceipt(argument(params, 2));
+    const cutoff = num(argument(params, 3), "arrival cutoff");
+    const business = num(argument(params, 4), "business time");
+    try {
+      if (action === "timed-recheck") {
+        return await recheckReceipt(store, receipt, cutoff, business);
+      }
+      return await participation(store, receipt, cutoff, business, num(argument(params, 5), "limit", 1, 200));
+    } finally {
+      await store.close();
+    }
   }
   const size = num(n, "byte chunk", 1, 131072);
   const read = (files: string[]) => workspace(files, size);
